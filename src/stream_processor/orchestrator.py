@@ -7,12 +7,10 @@ import torch
 from stream_processor.events import Event, EventEmitter
 from stream_processor.lanes import LaneMap
 from stream_processor.live_ui import LiveDisplay
-from stream_processor.models import OCRReader, PlatePoseDetector, VehicleDetector
-from stream_processor.preprocessing import (
-    crop_from_bbox,
-    rectify_plate,
-    sharpness_score,
-)
+from stream_processor.models import (OCRReader, PlatePoseDetector,
+                                     VehicleDetector)
+from stream_processor.preprocessing import (crop_from_bbox, rectify_plate,
+                                            sharpness_score)
 from stream_processor.tracking import TrackRegistry, TriggerLine
 from stream_processor.utils.logger import log
 
@@ -39,7 +37,10 @@ class LPRPipeline:
             conf=config["thresholds"]["plate_conf"],
         )
         self.ocr = OCRReader(
-            config["models"]["ocr"], config["models"]["charset"], self.device
+            config["models"]["ocr"],
+            config["models"]["charset"],
+            self.device,
+            ocr_cfg=config.get("ocr", {}),
         )
         log.info(f"  ✓ Models ready (charset: {len(self.ocr.charset)} chars)")
 

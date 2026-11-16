@@ -1,3 +1,7 @@
+ocr:
+  clahe: false
+  clahe_clip: 2.0
+  clahe_tile: 8
 models:
   vehicle: K:\Bestel\LPR Model\Stream Processing\weights\vehicle_best.pt
   plate: K:\Bestel\LPR Model\Stream Processing\weights\plate_pose_best.pt

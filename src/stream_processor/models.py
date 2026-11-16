@@ -92,7 +92,8 @@ class LPRNet(nn.Module):
 
 
 class OCRReader:
-    def __init__(self, weights, charset_path, device):
+    def __init__(self, weights, charset_path, device, ocr_cfg=None):
+        ocr_cfg = ocr_cfg or {}
         self.device = device
         self.charset = (
             Path(charset_path).read_text(encoding="utf-8").strip().split("\n")
@@ -108,9 +109,20 @@ class OCRReader:
                 T.Normalize(mean=[0.5], std=[0.5]),
             ]
         )
+        self.use_clahe = bool(ocr_cfg.get("clahe", False))
+        self.clahe = cv2.createCLAHE(
+            clipLimit=float(ocr_cfg.get("clahe_clip", 2.0)),
+            tileGridSize=(
+                int(ocr_cfg.get("clahe_tile", 8)),
+                int(ocr_cfg.get("clahe_tile", 8)),
+            ),
+        )
 
     def read(self, rectified_bgr):
+
         gray = cv2.cvtColor(rectified_bgr, cv2.COLOR_BGR2GRAY)
+        if self.use_clahe:
+            gray = self.clahe.apply(gray)
         pil = Image.fromarray(gray)
         tensor = self.transform(pil).unsqueeze(0).to(self.device)
         with torch.no_grad():
