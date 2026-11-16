@@ -20,6 +20,11 @@ samples/*.avi
 samples/*.mov
 samples/*.mkv
 
+# Python build metadata
+*.egg-info/
+build/
+dist/
+
 # Environments
 .venv/
 venv/
