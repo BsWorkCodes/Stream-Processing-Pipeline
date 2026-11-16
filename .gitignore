@@ -1,0 +1,26 @@
+﻿# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+
+# Model Weights (ignore large binaries)
+weights/*.pt
+weights/*.pth
+weights/*.onnx
+weights/*.rknn
+weights/*.hef
+
+# Runtime data (Events & Crops)
+events/
+events/crops/
+events/*.jsonl
+
+# Sample Videos (keep the folder, ignore the large video files)
+samples/*.mp4
+samples/*.avi
+samples/*.mov
+samples/*.mkv
+
+# Environments
+.venv/
+venv/
+env/
