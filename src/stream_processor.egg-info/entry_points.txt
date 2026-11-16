@@ -1,0 +1,2 @@
+[console_scripts]
+stream-processor = stream_processor.main:main

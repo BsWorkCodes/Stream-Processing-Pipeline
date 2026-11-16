@@ -1,0 +1,272 @@
+import time
+from pathlib import Path
+
+import cv2
+import torch
+
+from stream_processor.events import Event, EventEmitter
+from stream_processor.lanes import LaneMap
+from stream_processor.live_ui import LiveDisplay
+from stream_processor.models import OCRReader, PlatePoseDetector, VehicleDetector
+from stream_processor.preprocessing import (
+    crop_from_bbox,
+    rectify_plate,
+    sharpness_score,
+)
+from stream_processor.tracking import TrackRegistry, TriggerLine
+from stream_processor.utils.logger import log
+
+
+class LPRPipeline:
+    def __init__(self, config):
+        self.config = config
+        self._config_path = config.get("_config_path")
+        dev = config["runtime"]["device"]
+        if dev == "auto":
+            dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.device = dev
+        log.info(f"Device: {self.device}")
+
+        log.info("Loading models...")
+        self.vehicle = VehicleDetector(
+            config["models"]["vehicle"],
+            self.device,
+            conf=config["thresholds"]["vehicle_conf"],
+        )
+        self.plate = PlatePoseDetector(
+            config["models"]["plate"],
+            self.device,
+            conf=config["thresholds"]["plate_conf"],
+        )
+        self.ocr = OCRReader(
+            config["models"]["ocr"], config["models"]["charset"], self.device
+        )
+        log.info(f"  ✓ Models ready (charset: {len(self.ocr.charset)} chars)")
+
+        x1, y1, x2, y2 = config["trigger"]["line"]
+        self.trigger = TriggerLine(
+            (x1, y1), (x2, y2), hysteresis=config["trigger"]["hysteresis_px"]
+        )
+        self.tracks = TrackRegistry(config["runtime"]["max_lost_frames"])
+        self.emitted_tracks = set()
+        self.lanes = LaneMap(
+            config.get("lanes", {}).get("dividers", []),
+            tolerance_px=config.get("lanes", {}).get("tolerance_px", 30),
+            numbering=config.get("lanes", {}).get("numbering", "right_to_left"),
+        )
+        self.emitter = EventEmitter(config["output"]["dir"], config["output"]["jsonl"])
+
+        self.plate_w = config["plate"]["width"]
+        self.plate_h = config["plate"]["height"]
+        self.expected_len = config["thresholds"]["expected_len"]
+        self.min_crop = config["thresholds"]["min_crop_size"]
+        self.display = config["runtime"]["display"]
+        self.save_rect = config["output"]["save_plate_rect"]
+        self.direction = config["trigger"].get("direction", "down")
+        self.stats = dict(
+            frames=0, vehicles=0, triggers=0, no_plate=0, accepted=0, rejected=0
+        )
+        self.latest_result, self.live = None, None
+
+    def _open_source(self):
+        src = self.config["source"]
+        path = src["path"]
+        if src["type"] == "camera":
+            path = int(path)
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            raise RuntimeError(f"Cannot open source: {path}")
+        return cap
+
+    def _should_fire(self, state, cs):
+        h = self.trigger.hysteresis
+        if self.direction == "down":
+            if cs < -h:
+                state.was_before = True
+            if state.was_before and cs > h and not state.crossed:
+                return True
+        else:
+            if cs > h:
+                state.was_before = True
+            if state.was_before and cs < -h and not state.crossed:
+                return True
+        return False
+
+    def _update_trigger_line(self, coords):
+        self.trigger = TriggerLine(
+            (coords[0], coords[1]), (coords[2], coords[3]), self.trigger.hysteresis
+        )
+        for st in self.tracks.tracks.values():
+            st.prev_side, st.crossed, st.was_before = 0.0, False, False
+        log.info(
+            f"✓ Trigger updated: ({self.trigger.x1},{self.trigger.y1}) → ({self.trigger.x2},{self.trigger.y2})"
+        )
+        self._save_config()
+
+    def _update_lanes(self, dividers):
+        self.lanes = LaneMap(dividers, self.lanes.tolerance_px, self.lanes.numbering)
+        log.info(f"✓ Lanes updated: {len(dividers)} dividers")
+        self._save_config()
+
+    def _save_config(self):
+        if not self._config_path:
+            return
+        import yaml
+
+        self.config["trigger"]["line"] = [
+            int(self.trigger.x1),
+            int(self.trigger.y1),
+            int(self.trigger.x2),
+            int(self.trigger.y2),
+        ]
+        self.config["lanes"] = {
+            "dividers": self.lanes.dividers,
+            "tolerance_px": self.lanes.tolerance_px,
+            "numbering": self.lanes.numbering,
+        }
+        cfg_copy = {k: v for k, v in self.config.items() if k != "_config_path"}
+        try:
+            with open(self._config_path, "w", encoding="utf-8") as f:
+                yaml.dump(
+                    cfg_copy,
+                    f,
+                    default_flow_style=False,
+                    sort_keys=False,
+                    allow_unicode=True,
+                )
+            log.info(f"  💾 Config saved: {self._config_path}")
+        except Exception as e:
+            log.error(f"Config save failed: {e}")
+
+    def _process_triggered(self, state, ts, ax, ay):
+        if state.track_id in self.emitted_tracks:
+            return
+        self.emitted_tracks.add(state.track_id)
+        kpts, plate_conf = self.plate.detect(state.best_crop)
+        if kpts is None:
+            self.stats["no_plate"] += 1
+            return
+        rect = rectify_plate(state.best_crop, kpts, self.plate_w, self.plate_h)
+        crop_path = (
+            self.emitter.save_crop(rect, ts, state.track_id) if self.save_rect else ""
+        )
+        text, ocr_conf = self.ocr.read(rect)
+        ok = len(text) == self.expected_len
+        lane_str, between = self.lanes.locate(ax, ay)
+        event = Event(
+            timestamp=ts,
+            track_id=int(state.track_id),
+            status="accepted" if ok else "rejected",
+            text=text,
+            reason="ok" if ok else f"length_{len(text)}",
+            plate_conf=float(plate_conf),
+            ocr_conf=float(ocr_conf),
+            crop_path=crop_path,
+            lane=lane_str,
+            meta={"between_lanes": between},
+        )
+        self.emitter.emit(event)
+        self.latest_result = {
+            "text": text,
+            "ocr_conf": float(ocr_conf),
+            "lane": lane_str,
+            "track_id": int(state.track_id),
+        }
+        sym = "✓" if ok else "✗"
+        log.info(
+            f"  {sym} [{state.track_id}] {text!r} | lane {lane_str} | plate={plate_conf:.2f} ocr={ocr_conf:.2f}"
+        )
+
+    def run(self):
+        cap = self._open_source()
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(
+            cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        )
+        log.info(f"Source: {W}x{H} @ {fps:.1f} fps")
+        if self.display:
+            self.live = LiveDisplay(
+                "LPR Pipeline",
+                W,
+                H,
+                max_w=self.config["runtime"].get("display_max_width", 1600),
+                max_h=self.config["runtime"].get("display_max_height", 900),
+            )
+            self.live.set_callbacks(
+                on_trigger_update=self._update_trigger_line,
+                on_lanes_update=self._update_lanes,
+                on_save=self._save_config,
+            )
+            log.info(f"Display: scaled to {self.live.display_w}x{self.live.display_h}")
+
+        t_start, fps_window = time.time(), []
+        try:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                t_frame = time.time()
+                self.stats["frames"] += 1
+                ts = self.emitter.timestamp()
+                detections = self.vehicle.track(frame)
+                active, fired = set(), []
+                for track_id, bbox, cls_id in detections:
+                    active.add(track_id)
+                    x1, y1, x2, y2 = bbox
+                    ax, ay = (x1 + x2) / 2, y2
+                    cs = self.trigger.normalized_side(ax, ay)
+                    state = self.tracks.get_or_create(track_id, cs)
+                    state.cls_id = cls_id
+                    if not state.crossed:
+                        crop = crop_from_bbox(frame, bbox, self.min_crop)
+                        if crop is not None:
+                            sh, area = (
+                                sharpness_score(crop),
+                                crop.shape[0] * crop.shape[1],
+                            )
+                            score = sh * (area**0.5)
+                            if score > state.best_sharpness:
+                                state.best_crop, state.best_sharpness = (
+                                    crop.copy(),
+                                    score,
+                                )
+                    if self._should_fire(state, cs):
+                        state.crossed = True
+                        self.stats["triggers"] += 1
+                        fired.append((state, ax, ay))
+                    state.prev_side = cs
+                for state, ax, ay in fired:
+                    if state.best_crop is not None:
+                        self._process_triggered(state, ts, ax, ay)
+                before = set(self.tracks.tracks.keys())
+                self.tracks.cleanup(active)
+                for tid in before - set(self.tracks.tracks.keys()):
+                    self.emitted_tracks.discard(tid)
+                self.stats["vehicles"] = len(active)
+                self.stats["accepted"] = self.emitter.stats.get("accepted", 0)
+                self.stats["rejected"] = self.emitter.stats.get("rejected", 0)
+                fps_window.append(t_frame)
+                fps_window = [t for t in fps_window if t > t_frame - 2.0]
+                cur_fps = len(fps_window) / 2.0 if fps_window else 0.0
+                if self.live:
+                    if self.live.render(
+                        frame,
+                        detections,
+                        self.trigger,
+                        self.lanes,
+                        self.stats,
+                        cur_fps,
+                        self.latest_result,
+                        self.vehicle.names,
+                    ):
+                        break
+        except KeyboardInterrupt:
+            log.info("Interrupted.")
+        finally:
+            cap.release()
+            if self.display:
+                cv2.destroyAllWindows()
+        log.info("=" * 60)
+        for k, v in self.stats.items():
+            log.info(f"  {k:<12}: {v}")
+        log.info("=" * 60)

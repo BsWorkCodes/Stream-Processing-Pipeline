@@ -1,0 +1,52 @@
+models:
+  vehicle: K:\Bestel\LPR Model\Stream Processing\weights\vehicle_best.pt
+  plate: K:\Bestel\LPR Model\Stream Processing\weights\plate_pose_best.pt
+  ocr: K:\Bestel\LPR Model\Stream Processing\weights\lprnet_best.pt
+  charset: K:\Bestel\LPR Model\Stream Processing\weights\charset.txt
+source:
+  type: file
+  path: K:\Bestel\LPR Model\Stream Processing\samples\traffic.mp4
+lanes:
+  dividers:
+  - - 2293.0
+    - 5.0
+    - 2437.0
+    - 2106.0
+  - - 2076.0
+    - 30.0
+    - 1290.0
+    - 2119.0
+  - - 1861.0
+    - 5.0
+    - 135.0
+    - 2124.0
+  tolerance_px: 30.0
+  numbering: right_to_left
+trigger:
+  line:
+  - 0
+  - 1272
+  - 4039
+  - 1274
+  hysteresis_px: 8.0
+  direction: down
+thresholds:
+  vehicle_conf: 0.4
+  plate_conf: 0.3
+  min_crop_size: 40
+  expected_len: 8
+plate:
+  width: 640
+  height: 160
+output:
+  dir: K:\Bestel\LPR Model\Stream Processing\events
+  save_vehicle_crop: true
+  save_plate_diag: true
+  save_plate_rect: true
+  jsonl: events.jsonl
+runtime:
+  device: auto
+  display: true
+  max_lost_frames: 30
+  display_max_width: 1600
+  display_max_height: 900
