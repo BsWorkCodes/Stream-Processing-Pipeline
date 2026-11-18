@@ -2,6 +2,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+import cv2
 
 from stream_processor.utils.logger import log
 
@@ -36,7 +37,7 @@ class EventEmitter:
         if crop is None or crop.size == 0:
             return ""
         name = f"{ts}_{track_id}_{tag}.jpg"
-        path = self.dir / name
+        path = self.crops_dir / name
         cv2.imwrite(str(path), crop)
         return str(path)
 
