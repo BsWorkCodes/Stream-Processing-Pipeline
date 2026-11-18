@@ -70,6 +70,8 @@ class LPRPipeline:
             frames=0, vehicles=0, triggers=0, no_plate=0, accepted=0, rejected=0
         )
         self.latest_result, self.live = None, None
+        self.best_crop_frames = {}       # track_id -> frame index when best_crop last updated
+        self.current_frame_idx = 0       # frame counter, advanced in run()
 
     def _open_source(self):
         src = self.config["source"]
@@ -143,12 +145,21 @@ class LPRPipeline:
 
     def _process_triggered(self, state, ts, ax, ay):
         if state.track_id in self.emitted_tracks:
+            log.info(f"[track {state.track_id}] SUPPRESSED (emitted_tracks)")
             return
         self.emitted_tracks.add(state.track_id)
         kpts, plate_conf = self.plate.detect(state.best_crop)
         if kpts is None:
             self.stats["no_plate"] += 1
+            shape = getattr(state.best_crop, "shape", None)
+            log.info(f"[track {state.track_id}] PLATE DETECT FAILED "
+                     f"(crop shape={shape})")
             return
+        crop_frame = self.best_crop_frames.get(state.track_id)
+        if crop_frame is not None:
+            log.info(f"[track {state.track_id}] trigger frame "
+                     f"{self.current_frame_idx}, best_crop from frame "
+                     f"{crop_frame} ({self.current_frame_idx - crop_frame} frames ago)")
         rect = rectify_plate(state.best_crop, kpts, self.plate_w, self.plate_h)
 
         vehicle_path = (
@@ -230,14 +241,28 @@ class LPRPipeline:
             log.info(f"Display: scaled to {self.live.display_w}x{self.live.display_h}")
 
         t_start, fps_window = time.time(), []
+        frame_idx = 0
+        t_fps_prev = time.time()
         try:
             while True:
                 ret, frame = cap.read()
                 if not ret:
                     break
                 t_frame = time.time()
+                frame_idx += 1
+                self.current_frame_idx = frame_idx
                 self.stats["frames"] += 1
                 ts = self.emitter.timestamp()
+
+                # FPS + frame-drop diagnostics (every 30 processed frames)
+                if frame_idx % 30 == 0:
+                    dt = t_frame - t_fps_prev
+                    wall_fps = 30.0 / dt if dt else 0.0
+                    video_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+                    drop = video_pos - frame_idx
+                    log.info(f"frame {frame_idx} | wall-fps {wall_fps:.1f} | "
+                             f"video_pos {video_pos} | dropped {drop}")
+                    t_fps_prev = t_frame
                 detections = self.vehicle.track(frame)
                 active, fired = set(), []
                 for track_id, bbox, cls_id in detections:
@@ -254,12 +279,15 @@ class LPRPipeline:
                                 sharpness_score(crop),
                                 crop.shape[0] * crop.shape[1],
                             )
-                            score = sh * (area**0.5)
-                            if score > state.best_sharpness:
+                            score = sh * area
+                            prev_frame = self.best_crop_frames.get(state.track_id)
+                            stale = prev_frame is not None and (frame_idx - prev_frame) > 50
+                            if stale or score > state.best_sharpness:
                                 state.best_crop, state.best_sharpness = (
                                     crop.copy(),
                                     score,
                                 )
+                                self.best_crop_frames[state.track_id] = frame_idx
                     if self._should_fire(state, cs):
                         state.crossed = True
                         self.stats["triggers"] += 1
@@ -272,6 +300,11 @@ class LPRPipeline:
                 self.tracks.cleanup(active)
                 for tid in before - set(self.tracks.tracks.keys()):
                     self.emitted_tracks.discard(tid)
+                    self.best_crop_frames.pop(tid, None)
+                    st = self.tracks.tracks.get(tid)
+                    if st is not None and not st.crossed:
+                        log.info(f"[track {tid}] EXITED WITHOUT CROSSING "
+                                 f"(was_before={st.was_before})")
                 self.stats["vehicles"] = len(active)
                 self.stats["accepted"] = self.emitter.stats.get("accepted", 0)
                 self.stats["rejected"] = self.emitter.stats.get("rejected", 0)
