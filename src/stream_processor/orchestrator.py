@@ -48,6 +48,26 @@ class LPRPipeline:
         self.trigger = TriggerLine(
             (x1, y1), (x2, y2), hysteresis=config["trigger"]["hysteresis_px"]
         )
+
+        num_lanes = max(1, len(config.get("lanes", {}).get("dividers", [])) + 1)
+        lines_cfg = config["trigger"].get("lines") or []
+        self.trigger_lines = []
+        for i in range(num_lanes):
+            if i < len(lines_cfg):
+                lx1, ly1, lx2, ly2 = lines_cfg[i]
+            else:
+                lx1, ly1, lx2, ly2 = x1, y1, x2, y2  # fallback to single line
+            self.trigger_lines.append(
+                TriggerLine(
+                    (lx1, ly1),
+                    (lx2, ly2),
+                    hysteresis=config["trigger"]["hysteresis_px"],
+                )
+            )
+        if lines_cfg:
+            log.info(f"Per-lane triggers: {len(self.trigger_lines)} lines")
+        else:
+            log.info(f"No trigger.lines — using single line for all {num_lanes} lanes")
         self.tracks = TrackRegistry(config["runtime"]["max_lost_frames"])
         self.emitted_tracks = set()
         self.lanes = LaneMap(
@@ -70,8 +90,10 @@ class LPRPipeline:
             frames=0, vehicles=0, triggers=0, no_plate=0, accepted=0, rejected=0
         )
         self.latest_result, self.live = None, None
-        self.best_crop_frames = {}       # track_id -> frame index when best_crop last updated
-        self.current_frame_idx = 0       # frame counter, advanced in run()
+        self.best_crop_frames = (
+            {}
+        )  # track_id -> frame index when best_crop last updated
+        self.current_frame_idx = 0  # frame counter, advanced in run()
 
     def _open_source(self):
         src = self.config["source"]
@@ -97,15 +119,33 @@ class LPRPipeline:
                 return True
         return False
 
-    def _update_trigger_line(self, coords):
-        self.trigger = TriggerLine(
-            (coords[0], coords[1]), (coords[2], coords[3]), self.trigger.hysteresis
-        )
+    def _update_trigger_line(self, lane_idx_or_coords, coords=None):
+        if coords is None:
+            lane_idx, coords = None, lane_idx_or_coords
+        else:
+            lane_idx = lane_idx_or_coords
+
+        x1, y1, x2, y2 = coords
+        new_line = TriggerLine((x1, y1), (x2, y2), self.trigger.hysteresis)
+
+        if lane_idx is None:
+            self.trigger_lines = [new_line] * len(self.trigger_lines)
+            self.trigger = new_line
+            log.info(f"✓ Trigger updated (all lanes): ({x1},{y1})→({x2},{y2})")
+            affected = lambda st: True
+        else:
+            lane_idx = max(0, min(lane_idx, len(self.trigger_lines) - 1))
+            self.trigger_lines[lane_idx] = new_line
+            if lane_idx == 0:
+                self.trigger = new_line
+            log.info(
+                f"✓ Trigger updated for lane {lane_idx + 1}: ({x1},{y1})→({x2},{y2})"
+            )
+            affected = lambda st: st.home_lane_idx in (None, lane_idx)
+
         for st in self.tracks.tracks.values():
-            st.prev_side, st.crossed, st.was_before = 0.0, False, False
-        log.info(
-            f"✓ Trigger updated: ({self.trigger.x1},{self.trigger.y1}) → ({self.trigger.x2},{self.trigger.y2})"
-        )
+            if affected(st):
+                st.prev_side, st.crossed, st.was_before = 0.0, False, False
         self._save_config()
 
     def _update_lanes(self, dividers):
@@ -152,14 +192,17 @@ class LPRPipeline:
         if kpts is None:
             self.stats["no_plate"] += 1
             shape = getattr(state.best_crop, "shape", None)
-            log.info(f"[track {state.track_id}] PLATE DETECT FAILED "
-                     f"(crop shape={shape})")
+            log.info(
+                f"[track {state.track_id}] PLATE DETECT FAILED " f"(crop shape={shape})"
+            )
             return
         crop_frame = self.best_crop_frames.get(state.track_id)
         if crop_frame is not None:
-            log.info(f"[track {state.track_id}] trigger frame "
-                     f"{self.current_frame_idx}, best_crop from frame "
-                     f"{crop_frame} ({self.current_frame_idx - crop_frame} frames ago)")
+            log.info(
+                f"[track {state.track_id}] trigger frame "
+                f"{self.current_frame_idx}, best_crop from frame "
+                f"{crop_frame} ({self.current_frame_idx - crop_frame} frames ago)"
+            )
         rect = rectify_plate(state.best_crop, kpts, self.plate_w, self.plate_h)
 
         vehicle_path = (
@@ -232,6 +275,7 @@ class LPRPipeline:
                 H,
                 max_w=self.config["runtime"].get("display_max_width", 1600),
                 max_h=self.config["runtime"].get("display_max_height", 900),
+                num_lanes=len(self.trigger_lines),
             )
             self.live.set_callbacks(
                 on_trigger_update=self._update_trigger_line,
@@ -260,8 +304,10 @@ class LPRPipeline:
                     wall_fps = 30.0 / dt if dt else 0.0
                     video_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
                     drop = video_pos - frame_idx
-                    log.info(f"frame {frame_idx} | wall-fps {wall_fps:.1f} | "
-                             f"video_pos {video_pos} | dropped {drop}")
+                    log.info(
+                        f"frame {frame_idx} | wall-fps {wall_fps:.1f} | "
+                        f"video_pos {video_pos} | dropped {drop}"
+                    )
                     t_fps_prev = t_frame
                 detections = self.vehicle.track(frame)
                 active, fired = set(), []
@@ -269,8 +315,18 @@ class LPRPipeline:
                     active.add(track_id)
                     x1, y1, x2, y2 = bbox
                     ax, ay = (x1 + x2) / 2, y2
-                    cs = self.trigger.normalized_side(ax, ay)
-                    state = self.tracks.get_or_create(track_id, cs)
+                    state = self.tracks.get_or_create(track_id, 0.0)
+                    if state.home_lane_idx is None:
+                        state.home_lane_idx = self.lanes.primary_index(ax, ay)
+                    lane_i = min(state.home_lane_idx, len(self.trigger_lines) - 1)
+                    trigger = self.trigger_lines[lane_i]
+                    cs = trigger.normalized_side(ax, ay)
+                    if (
+                        not state.crossed
+                        and not state.was_before
+                        and state.prev_side == 0.0
+                    ):
+                        state.prev_side = cs  # first-frame reference
                     state.cls_id = cls_id
                     if not state.crossed:
                         crop = crop_from_bbox(frame, bbox, self.min_crop)
@@ -281,7 +337,9 @@ class LPRPipeline:
                             )
                             score = sh * area
                             prev_frame = self.best_crop_frames.get(state.track_id)
-                            stale = prev_frame is not None and (frame_idx - prev_frame) > 50
+                            stale = (
+                                prev_frame is not None and (frame_idx - prev_frame) > 50
+                            )
                             if stale or score > state.best_sharpness:
                                 state.best_crop, state.best_sharpness = (
                                     crop.copy(),
@@ -303,8 +361,10 @@ class LPRPipeline:
                     self.best_crop_frames.pop(tid, None)
                     st = self.tracks.tracks.get(tid)
                     if st is not None and not st.crossed:
-                        log.info(f"[track {tid}] EXITED WITHOUT CROSSING "
-                                 f"(was_before={st.was_before})")
+                        log.info(
+                            f"[track {tid}] EXITED WITHOUT CROSSING "
+                            f"(was_before={st.was_before})"
+                        )
                 self.stats["vehicles"] = len(active)
                 self.stats["accepted"] = self.emitter.stats.get("accepted", 0)
                 self.stats["rejected"] = self.emitter.stats.get("rejected", 0)
@@ -315,7 +375,7 @@ class LPRPipeline:
                     if self.live.render(
                         frame,
                         detections,
-                        self.trigger,
+                        self.trigger_lines,
                         self.lanes,
                         self.stats,
                         cur_fps,
