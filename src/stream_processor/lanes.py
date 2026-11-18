@@ -41,3 +41,15 @@ class LaneMap:
             else:
                 break
         return str(self._map_number(rank + 1)), False
+
+    def primary_index(self, x, y):
+        """0-based lane index for trigger selection.
+        For between-lanes points, returns the first (lower) lane of the pair."""
+        lane_str, _ = self.locate(x, y)
+        if not lane_str:
+            return 0
+        first = lane_str.split(",")[0].strip()
+        try:
+            return max(0, int(first) - 1)
+        except ValueError:
+            return 0

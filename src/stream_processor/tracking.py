@@ -34,6 +34,7 @@ class TrackState:
     best_crop: np.ndarray = None
     best_sharpness: float = 0.0
     lost_frames: int = 0
+    home_lane_idx: int = None  # 0-based lane index, set once on first frame
     emission: dict = field(default_factory=dict)
 
 

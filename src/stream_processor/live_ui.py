@@ -42,12 +42,16 @@ class LiveDisplay:
     MODE_TRIGGER = "trigger"
     MODE_LANES = "lanes"
 
-    def __init__(self, window_name, source_w, source_h, max_w=1600, max_h=900):
+    def __init__(
+        self, window_name, source_w, source_h, max_w=1600, max_h=900, num_lanes=4
+    ):
         self.window_name = window_name
         self.scale = min(1.0, max_w / source_w, max_h / source_h)
         self.display_w = int(source_w * self.scale)
         self.display_h = int(source_h * self.scale)
         self.sidebar_w = 340
+        self.num_lanes = max(1, num_lanes)
+        self.active_lane_idx = 0
         self.font_lg = _load_font(22)
         self.font_md = _load_font(16)
         self.font_sm = _load_font(13)
@@ -74,7 +78,10 @@ class LiveDisplay:
             self.temp_points.append((sx, sy))
             if len(self.temp_points) == 2:
                 if self.on_trigger_update:
-                    self.on_trigger_update(self.temp_points[0] + self.temp_points[1])
+                    self.on_trigger_update(
+                        self.active_lane_idx,
+                        self.temp_points[0] + self.temp_points[1],
+                    )
                 self.temp_points = []
                 self.mode = self.MODE_VIEW
         elif self.mode == self.MODE_LANES:
@@ -101,6 +108,13 @@ class LiveDisplay:
                 self.MODE_VIEW if self.mode == self.MODE_LANES else self.MODE_LANES
             )
             self.temp_points, self.temp_dividers = [], []
+        elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
+            if self.mode == self.MODE_TRIGGER:
+                new_idx = min(int(chr(key)) - 1, self.num_lanes - 1)
+                if new_idx != self.active_lane_idx:
+                    self.active_lane_idx = new_idx
+                    self.temp_points = []  # discard half-drawn point on old lane
+                    log.info(f"Editing trigger for lane {self.active_lane_idx + 1}")
         elif key in (13, 10):
             if self.mode == self.MODE_LANES and self.temp_dividers:
                 if self.on_lanes_update:
@@ -115,13 +129,18 @@ class LiveDisplay:
         self,
         frame,
         detections,
-        trigger,
+        trigger_lines,
         lanes,
         stats,
         fps,
         latest_result=None,
         class_names=None,
     ):
+        # Accept either a list of TriggerLine or a single TriggerLine (legacy)
+        if trigger_lines is None:
+            trigger_lines = []
+        elif not isinstance(trigger_lines, (list, tuple)):
+            trigger_lines = [trigger_lines]
         main = cv2.resize(
             frame, (self.display_w, self.display_h), interpolation=cv2.INTER_AREA
         )
@@ -146,13 +165,29 @@ class LiveDisplay:
                 1,
             )
 
-        if trigger is not None:
+        for i, trig in enumerate(trigger_lines):
+            if trig is None:
+                continue
+            is_active = i == self.active_lane_idx and self.mode == self.MODE_TRIGGER
+            color = (0, 255, 0) if is_active else (0, 180, 0)
+            thickness = 3 if is_active else 1
             cv2.line(
                 main,
-                (int(trigger.x1 * self.scale), int(trigger.y1 * self.scale)),
-                (int(trigger.x2 * self.scale), int(trigger.y2 * self.scale)),
-                (0, 255, 0),
-                2,
+                (int(trig.x1 * self.scale), int(trig.y1 * self.scale)),
+                (int(trig.x2 * self.scale), int(trig.y2 * self.scale)),
+                color,
+                thickness,
+            )
+            lx = int(trig.x1 * self.scale) + 5
+            ly = int(trig.y1 * self.scale) - 5
+            cv2.putText(
+                main,
+                f"L{i + 1}",
+                (lx, max(15, ly)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                color,
+                1,
             )
 
         if lanes is not None:
@@ -254,7 +289,10 @@ class LiveDisplay:
             ],
             self.MODE_TRIGGER: [
                 ("MODE: DRAW TRIGGER", (255, 100, 100)),
+                (f"Active lane: {self.active_lane_idx + 1}", (255, 200, 100)),
                 ("Click 2 points", (200, 200, 200)),
+                ("[1-4] select lane", (200, 200, 200)),
+                ("[t] cancel", (200, 200, 200)),
             ],
             self.MODE_LANES: [
                 ("MODE: DRAW LANES", (255, 100, 255)),
