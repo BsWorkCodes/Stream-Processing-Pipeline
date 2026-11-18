@@ -63,6 +63,8 @@ class LPRPipeline:
         self.min_crop = config["thresholds"]["min_crop_size"]
         self.display = config["runtime"]["display"]
         self.save_rect = config["output"]["save_plate_rect"]
+        self.save_vehicle = config["output"].get("save_vehicle_crop", False)
+        self.save_plate_diag = config["output"].get("save_plate_diag", False)
         self.direction = config["trigger"].get("direction", "down")
         self.stats = dict(
             frames=0, vehicles=0, triggers=0, no_plate=0, accepted=0, rejected=0
@@ -148,6 +150,29 @@ class LPRPipeline:
             self.stats["no_plate"] += 1
             return
         rect = rectify_plate(state.best_crop, kpts, self.plate_w, self.plate_h)
+
+        vehicle_path = (
+            self.emitter.save_crop(state.best_crop, ts, state.track_id, tag="vehicle")
+            if self.save_vehicle
+            else ""
+        )
+
+        if self.save_plate_diag:
+            # Bounding box of the 4 pose keypoints, relative to the vehicle crop
+            xs = [p[0] for p in kpts]
+            ys = [p[1] for p in kpts]
+            x1, y1 = max(0, int(min(xs))), max(0, int(min(ys)))
+            x2 = min(state.best_crop.shape[1], int(max(xs)))
+            y2 = min(state.best_crop.shape[0], int(max(ys)))
+            diag_crop = state.best_crop[y1:y2, x1:x2] if x2 > x1 and y2 > y1 else None
+            diag_path = (
+                self.emitter.save_crop(diag_crop, ts, state.track_id, tag="plate_diag")
+                if diag_crop is not None
+                else ""
+            )
+        else:
+            diag_path = ""
+
         crop_path = (
             self.emitter.save_crop(rect, ts, state.track_id) if self.save_rect else ""
         )
@@ -164,7 +189,11 @@ class LPRPipeline:
             ocr_conf=float(ocr_conf),
             crop_path=crop_path,
             lane=lane_str,
-            meta={"between_lanes": between},
+            meta={
+                "between_lanes": between,
+                "vehicle_path": vehicle_path,
+                "plate_diag_path": diag_path,
+            },
         )
         self.emitter.emit(event)
         self.latest_result = {

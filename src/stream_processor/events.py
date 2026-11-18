@@ -32,11 +32,12 @@ class EventEmitter:
     def timestamp(self):
         return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
-    def save_crop(self, crop_bgr, ts, track_id):
-        import cv2
-
-        path = self.crops_dir / f"{ts}_track{track_id}.jpg"
-        cv2.imwrite(str(path), crop_bgr)
+    def save_crop(self, crop, ts, track_id, tag="rect"):
+        if crop is None or crop.size == 0:
+            return ""
+        name = f"{ts}_{track_id}_{tag}.jpg"
+        path = self.dir / name
+        cv2.imwrite(str(path), crop)
         return str(path)
 
     def emit(self, event: Event):
