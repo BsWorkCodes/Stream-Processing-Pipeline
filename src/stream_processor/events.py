@@ -2,6 +2,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+
 import cv2
 
 from stream_processor.utils.logger import log

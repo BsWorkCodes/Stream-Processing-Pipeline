@@ -6,13 +6,26 @@ import torch
 
 from stream_processor.events import Event, EventEmitter
 from stream_processor.lanes import LaneMap
-from stream_processor.live_ui import LiveDisplay
+from stream_processor.live_ui import LiveDisplay, display_plate
 from stream_processor.models import (OCRReader, PlatePoseDetector,
                                      VehicleDetector)
 from stream_processor.preprocessing import (crop_from_bbox, rectify_plate,
                                             sharpness_score)
 from stream_processor.tracking import TrackRegistry, TriggerLine
 from stream_processor.utils.logger import log
+
+
+def _denorm(coords, W, H):
+    """Convert normalized [x1,y1,x2,y2] to absolute pixels.
+    Legacy absolute coords (any value > 1.0) pass through unchanged."""
+    x1, y1, x2, y2 = coords
+    if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.0:
+        return [x1 * W, y1 * H, x2 * W, y2 * H]
+    return [x1, y1, x2, y2]
+
+
+def _norm_point(x, y, W, H):
+    return [round(x / W, 4), round(y / H, 4)]
 
 
 class LPRPipeline:
@@ -44,37 +57,8 @@ class LPRPipeline:
         )
         log.info(f"  ✓ Models ready (charset: {len(self.ocr.charset)} chars)")
 
-        x1, y1, x2, y2 = config["trigger"]["line"]
-        self.trigger = TriggerLine(
-            (x1, y1), (x2, y2), hysteresis=config["trigger"]["hysteresis_px"]
-        )
-
-        num_lanes = max(1, len(config.get("lanes", {}).get("dividers", [])) + 1)
-        lines_cfg = config["trigger"].get("lines") or []
-        self.trigger_lines = []
-        for i in range(num_lanes):
-            if i < len(lines_cfg):
-                lx1, ly1, lx2, ly2 = lines_cfg[i]
-            else:
-                lx1, ly1, lx2, ly2 = x1, y1, x2, y2  # fallback to single line
-            self.trigger_lines.append(
-                TriggerLine(
-                    (lx1, ly1),
-                    (lx2, ly2),
-                    hysteresis=config["trigger"]["hysteresis_px"],
-                )
-            )
-        if lines_cfg:
-            log.info(f"Per-lane triggers: {len(self.trigger_lines)} lines")
-        else:
-            log.info(f"No trigger.lines — using single line for all {num_lanes} lanes")
         self.tracks = TrackRegistry(config["runtime"]["max_lost_frames"])
         self.emitted_tracks = set()
-        self.lanes = LaneMap(
-            config.get("lanes", {}).get("dividers", []),
-            tolerance_px=config.get("lanes", {}).get("tolerance_px", 30),
-            numbering=config.get("lanes", {}).get("numbering", "right_to_left"),
-        )
         self.emitter = EventEmitter(config["output"]["dir"], config["output"]["jsonl"])
 
         self.plate_w = config["plate"]["width"]
@@ -95,6 +79,42 @@ class LPRPipeline:
         )  # track_id -> frame index when best_crop last updated
         self.current_frame_idx = 0  # frame counter, advanced in run()
 
+    def _build_geometry(self):
+        """Called after source is open — W and H are known."""
+        W, H = self.W, self.H
+        hyst = self.config["trigger"]["hysteresis_px"]
+
+        # Master line (legacy single-line)
+        master_coords = self.config["trigger"]["line"]
+        mx1, my1, mx2, my2 = _denorm(master_coords, W, H)
+        self.trigger = TriggerLine((mx1, my1), (mx2, my2), hysteresis=hyst)
+
+        # Per-lane lines
+        num_lanes = max(1, len(self.config.get("lanes", {}).get("dividers", [])) + 1)
+        lines_cfg = self.config["trigger"].get("lines") or []
+        self.trigger_lines = []
+        for i in range(num_lanes):
+            if i < len(lines_cfg):
+                lx1, ly1, lx2, ly2 = _denorm(lines_cfg[i], W, H)
+            else:
+                lx1, ly1, lx2, ly2 = mx1, my1, mx2, my2
+            self.trigger_lines.append(
+                TriggerLine((lx1, ly1), (lx2, ly2), hysteresis=hyst)
+            )
+        if lines_cfg:
+            log.info(f"Per-lane triggers: {len(self.trigger_lines)} lines")
+        else:
+            log.info(f"No trigger.lines — using single line for {num_lanes} lanes")
+
+        # Lane dividers
+        lane_cfg = self.config.get("lanes", {})
+        denormed_dividers = [_denorm(d, W, H) for d in lane_cfg.get("dividers", [])]
+        self.lanes = LaneMap(
+            denormed_dividers,
+            tolerance_px=lane_cfg.get("tolerance_px", 30),
+            numbering=lane_cfg.get("numbering", "right_to_left"),
+        )
+
     def _open_source(self):
         src = self.config["source"]
         path = src["path"]
@@ -103,6 +123,9 @@ class LPRPipeline:
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
             raise RuntimeError(f"Cannot open source: {path}")
+        self.W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        log.info(f"Source resolution: {self.W}x{self.H}")
         return cap
 
     def _should_fire(self, state, cs):
@@ -153,19 +176,39 @@ class LPRPipeline:
         log.info(f"✓ Lanes updated: {len(dividers)} dividers")
         self._save_config()
 
+    def _clear_triggers(self):
+        """Reset all trigger lines to a single horizontal line at 85% height."""
+        W, H = self.W, self.H
+        y = int(H * 0.85)
+        default = TriggerLine((0, y), (W, y), self.trigger.hysteresis)
+        self.trigger = default
+        self.trigger_lines = [
+            TriggerLine((0, y), (W, y), self.trigger.hysteresis)
+            for _ in self.trigger_lines
+        ]
+        for st in self.tracks.tracks.values():
+            st.prev_side, st.crossed, st.was_before = 0.0, False, False
+        log.info("✓ All trigger lines reset to default horizontal line")
+        self._save_config()
+
     def _save_config(self):
         if not self._config_path:
             return
         import yaml
 
-        self.config["trigger"]["line"] = [
-            int(self.trigger.x1),
-            int(self.trigger.y1),
-            int(self.trigger.x2),
-            int(self.trigger.y2),
+        W, H = self.W, self.H
+        self.config["trigger"]["line"] = _norm_point(
+            self.trigger.x1, self.trigger.y1, W, H
+        ) + _norm_point(self.trigger.x2, self.trigger.y2, W, H)
+        self.config["trigger"]["lines"] = [
+            _norm_point(t.x1, t.y1, W, H) + _norm_point(t.x2, t.y2, W, H)
+            for t in self.trigger_lines
         ]
         self.config["lanes"] = {
-            "dividers": self.lanes.dividers,
+            "dividers": [
+                _norm_point(d[0], d[1], W, H) + _norm_point(d[2], d[3], W, H)
+                for d in self.lanes.dividers
+            ],
             "tolerance_px": self.lanes.tolerance_px,
             "numbering": self.lanes.numbering,
         }
@@ -247,6 +290,7 @@ class LPRPipeline:
                 "between_lanes": between,
                 "vehicle_path": vehicle_path,
                 "plate_diag_path": diag_path,
+                "text_display": display_plate(text),
             },
         )
         self.emitter.emit(event)
@@ -264,10 +308,9 @@ class LPRPipeline:
     def run(self):
         cap = self._open_source()
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
-        W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(
-            cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
-        )
+        W, H = self.W, self.H
         log.info(f"Source: {W}x{H} @ {fps:.1f} fps")
+        self._build_geometry()  # ← NEW: build triggers/lanes now that W,H known
         if self.display:
             self.live = LiveDisplay(
                 "LPR Pipeline",
@@ -281,6 +324,7 @@ class LPRPipeline:
                 on_trigger_update=self._update_trigger_line,
                 on_lanes_update=self._update_lanes,
                 on_save=self._save_config,
+                on_clear_triggers=self._clear_triggers,
             )
             log.info(f"Display: scaled to {self.live.display_w}x{self.live.display_h}")
 

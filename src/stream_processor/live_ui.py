@@ -37,6 +37,16 @@ def _persian(text):
         return text
 
 
+DISPLAY_MAP = {"ا": "الف"}
+
+
+def display_plate(text):
+    """Convert canonical label (8 chars, uses ا) to human-readable form (uses الف)."""
+    if text and len(text) == 8 and text[2] in DISPLAY_MAP:
+        return text[:2] + DISPLAY_MAP[text[2]] + text[3:]
+    return text
+
+
 class LiveDisplay:
     MODE_VIEW = "view"
     MODE_TRIGGER = "trigger"
@@ -61,14 +71,18 @@ class LiveDisplay:
         self.latest_result = None
         self.on_trigger_update = None
         self.on_lanes_update = None
+        self.on_clear_triggers = None
         self.on_save = None
         cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
         cv2.setMouseCallback(window_name, self._on_mouse)
 
-    def set_callbacks(self, on_trigger_update, on_lanes_update, on_save):
+    def set_callbacks(
+        self, on_trigger_update, on_lanes_update, on_save, on_clear_triggers=None
+    ):
         self.on_trigger_update = on_trigger_update
         self.on_lanes_update = on_lanes_update
         self.on_save = on_save
+        self.on_clear_triggers = on_clear_triggers
 
     def _on_mouse(self, event, dx, dy, flags, param):
         if event != cv2.EVENT_LBUTTONDOWN or dx >= self.display_w:
@@ -108,7 +122,7 @@ class LiveDisplay:
                 self.MODE_VIEW if self.mode == self.MODE_LANES else self.MODE_LANES
             )
             self.temp_points, self.temp_dividers = [], []
-        elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
+        elif key in (ord(str(d)) for d in range(1, 10)):
             if self.mode == self.MODE_TRIGGER:
                 new_idx = min(int(chr(key)) - 1, self.num_lanes - 1)
                 if new_idx != self.active_lane_idx:
@@ -123,6 +137,16 @@ class LiveDisplay:
         elif key == ord("s"):
             if self.on_save:
                 self.on_save()
+
+        elif key == ord("c"):
+            if self.mode == self.MODE_TRIGGER:
+                if self.on_clear_triggers:
+                    self.on_clear_triggers()
+                self.temp_points = []
+                self.mode = self.MODE_VIEW
+            elif self.mode == self.MODE_LANES:
+                self.temp_dividers = []
+                self.temp_points = []
         return False
 
     def render(
@@ -238,7 +262,7 @@ class LiveDisplay:
         if latest_result:
             draw.text(
                 (x, y),
-                _persian(latest_result.get("text", "")),
+                _persian(display_plate(latest_result.get("text", ""))),
                 font=self.font_lg,
                 fill=(0, 255, 0),
             )
@@ -288,10 +312,10 @@ class LiveDisplay:
                 ("[q] quit", (200, 200, 200)),
             ],
             self.MODE_TRIGGER: [
-                ("MODE: DRAW TRIGGER", (255, 100, 100)),
-                (f"Active lane: {self.active_lane_idx + 1}", (255, 200, 100)),
-                ("Click 2 points", (200, 200, 200)),
-                ("[1-4] select lane", (200, 200, 200)),
+                (f"▶ DRAWING LANE {self.active_lane_idx + 1} ◀", (255, 255, 0)),
+                ("Click 2 points for THIS lane", (200, 200, 200)),
+                (f"[1-{self.num_lanes}] switch lane", (255, 200, 100)),
+                ("[c] clear all triggers", (200, 200, 200)),
                 ("[t] cancel", (200, 200, 200)),
             ],
             self.MODE_LANES: [
